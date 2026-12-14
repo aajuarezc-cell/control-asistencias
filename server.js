@@ -441,6 +441,13 @@ const PERSONAL_BOT = [
     "Martin", "Emanuel", "Roberto", "Raul"
 ];
 
+const INDICE_A_PERSONA = {};
+const PERSONA_A_INDICE = {};
+PERSONAL_BOT.forEach((persona, idx) => {
+    INDICE_A_PERSONA[idx] = persona;
+    PERSONA_A_INDICE[persona] = idx;
+});
+
 function formatearFechaConDia(fechaStr) {
     if (!fechaStr) return 'Sin fecha';
     const partes = fechaStr.split('-');
@@ -452,9 +459,10 @@ function formatearFechaConDia(fechaStr) {
     return fechaStr;
 }
 
-async function enviarMensajeTelegram(chatId, texto, parseMode = undefined) {
+async function enviarMensajeTelegram(chatId, texto, parseMode = undefined, replyMarkup = undefined) {
     const body = { chat_id: chatId, text: texto };
     if (parseMode) body.parse_mode = parseMode;
+    if (replyMarkup) body.reply_markup = replyMarkup;
 
     const response = await fetch(`${TELEGRAM_API_URL}/sendMessage`, {
         method: 'POST',
@@ -462,6 +470,85 @@ async function enviarMensajeTelegram(chatId, texto, parseMode = undefined) {
         body: JSON.stringify(body)
     });
     return response.json();
+}
+
+async function editarMensajeTelegram(chatId, messageId, texto, replyMarkup = { inline_keyboard: [] }) {
+    const response = await fetch(`${TELEGRAM_API_URL}/editMessageText`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            chat_id: chatId,
+            message_id: messageId,
+            text: texto,
+            reply_markup: replyMarkup
+        })
+    });
+    return response.json();
+}
+
+async function responderCallback(callbackQueryId, textoToast = 'Listo') {
+    await fetch(`${TELEGRAM_API_URL}/answerCallbackQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            callback_query_id: callbackQueryId,
+            text: textoToast
+        })
+    });
+}
+
+function formatearFichaPendiente(item) {
+    const iconoTipo = item.tipo === 'Reunión' ? '📅' : '⚡';
+    const fechaTexto = item.vencimiento ? `\n• Fecha: ${formatearFechaConDia(item.vencimiento)}` : '';
+    const horaTexto = item.horaReunion ? `\n• Hora: ${item.horaReunion}` : '';
+
+    return (
+        `${iconoTipo} [${item.folio}] ${item.incidente}\n` +
+        `• Tipo: ${item.tipo}\n` +
+        `• Prioridad: ${item.prioridad || 'Media'}\n` +
+        `• Asignado a: ${item.turnado || 'Sin asignar'}` +
+        `${fechaTexto}${horaTexto}`
+    );
+}
+
+function construirTecladoAccionesPendiente(item) {
+    const filaAcciones = [
+        { text: '✅ Finalizar', callback_data: `fin:${item.folio}` },
+        { text: '🚨 Alta', callback_data: `pr:${item.folio}:Alta` },
+        { text: '👤 Asignar', callback_data: `ma:${item.folio}` }
+    ];
+
+    const filaPrioridades = [
+        { text: 'Prioridad Baja', callback_data: `pr:${item.folio}:Baja` },
+        { text: 'Prioridad Media', callback_data: `pr:${item.folio}:Media` }
+    ];
+
+    return {
+        inline_keyboard: [filaAcciones, filaPrioridades]
+    };
+}
+
+function construirTecladoConfiguracionInicial(folio) {
+    const filas = [
+        [
+            { text: '🔴 Alta', callback_data: `pr:${folio}:Alta` },
+            { text: '🟡 Media', callback_data: `pr:${folio}:Media` },
+            { text: '🟢 Baja', callback_data: `pr:${folio}:Baja` }
+        ]
+    ];
+
+    for (let i = 0; i < PERSONAL_BOT.length; i += 3) {
+        filas.push(
+            PERSONAL_BOT.slice(i, i + 3).map(persona => ({
+                text: persona,
+                callback_data: `sa:${folio}:${PERSONA_A_INDICE[persona]}`
+            }))
+        );
+    }
+
+    filas.push([{ text: '✅ Listo / Finalizar', callback_data: `fin:${folio}` }]);
+
+    return { inline_keyboard: filas };
 }
 
 async function construirReporteAgendaMarkdown() {
@@ -494,44 +581,41 @@ async function construirReporteAgendaMarkdown() {
     return mensaje.trim();
 }
 
-async function construirListaPendientesDetallada() {
+async function enviarPendientesConBotones(chatId) {
     const pendientes = await Pendiente.find({ finalizado: false });
-
     const reuniones = pendientes.filter(p => p.tipo === 'Reunión');
     const actividades = pendientes.filter(p => p.tipo !== 'Reunión');
 
     if (reuniones.length === 0 && actividades.length === 0) {
-        return `✅ No tienes pendientes ni reuniones activas en este momento.`;
+        await enviarMensajeTelegram(chatId, `✅ No tienes pendientes ni reuniones activas en este momento.`);
+        return;
     }
 
-    let mensaje = `📋 Pendientes Activos (Agenda y Actividades)\n\n`;
+    await enviarMensajeTelegram(
+        chatId,
+        `📋 Pendientes Activos (${reuniones.length} en Agenda / ${actividades.length} Actividades):`
+    );
 
-    mensaje += `📅 Agenda / Reuniones (${reuniones.length}):\n`;
-    if (reuniones.length > 0) {
-        reuniones.forEach(reu => {
-            const fechaTexto = reu.vencimiento ? formatearFechaConDia(reu.vencimiento) : 'Sin fecha';
-            const horaTexto = reu.horaReunion ? ` a las ${reu.horaReunion}` : '';
-            mensaje += `• [${reu.folio}] ${reu.incidente} (${fechaTexto}${horaTexto})\n\n`;
-        });
-    } else {
-        mensaje += `• Ninguna\n\n`;
+    for (const reu of reuniones) {
+        await enviarMensajeTelegram(
+            chatId,
+            formatearFichaPendiente(reu),
+            undefined,
+            construirTecladoAccionesPendiente(reu)
+        );
     }
 
-    mensaje += `⚡ Actividades (${actividades.length}):\n`;
-    if (actividades.length > 0) {
-        actividades.forEach(act => {
-            const prio = act.prioridad || 'Media';
-            const asignado = act.turnado || 'Sin asignar';
-            mensaje += `• [${act.folio}] (${prio}) ${act.incidente} — Asignado a: ${asignado}\n\n`;
-        });
-    } else {
-        mensaje += `• Ninguna\n\n`;
+    for (const act of actividades) {
+        await enviarMensajeTelegram(
+            chatId,
+            formatearFichaPendiente(act),
+            undefined,
+            construirTecladoAccionesPendiente(act)
+        );
     }
-
-    return mensaje.trim();
 }
 
-async function crearRegistroDesdeTelegram(textoOriginal) {
+async function crearRegistroDesdeTelegram(chatId, textoOriginal) {
     let limpio = textoOriginal.trim();
 
     const esReunion = /\b(reunion|reunión|junta)\b/i.test(limpio);
@@ -542,11 +626,11 @@ async function crearRegistroDesdeTelegram(textoOriginal) {
         .trim();
 
     if (!limpio) {
-        return (
-            "⚠️ Indica el tema, prioridad y responsable. Ejemplos:\n" +
-            "• Agendame actividad: Revisar servidores, prioridad alta, Raul\n" +
-            "• Agendame reunion: Junta UTIC, 2026-12-18, 10:30"
+        await enviarMensajeTelegram(
+            chatId,
+            "⚠️ Indica el tema de la actividad o reunión. Ejemplo:\nAgendame esta actividad: Revisar respaldos de red"
         );
+        return;
     }
 
     let prioridad = 'Media';
@@ -643,7 +727,8 @@ async function crearRegistroDesdeTelegram(textoOriginal) {
     }
 
     if (!tema) {
-        return "⚠️ Falta el tema o descripción de la actividad.";
+        await enviarMensajeTelegram(chatId, "⚠️ Falta el tema o descripción del registro.");
+        return;
     }
 
     const prefijo = tipo === 'Reunión' ? 'REU' : 'ACT';
@@ -673,64 +758,104 @@ async function crearRegistroDesdeTelegram(textoOriginal) {
 
     await nuevoRegistro.save();
 
-    let respuesta = `✅ ${tipo} registrada con éxito\n\n`;
-    respuesta += `• Folio: ${nuevoRegistro.folio}\n`;
-    respuesta += `• Tema: ${nuevoRegistro.incidente}\n`;
-    respuesta += `• Prioridad: ${nuevoRegistro.prioridad}\n`;
-    if (nuevoRegistro.turnado) respuesta += `• Asignado a: ${nuevoRegistro.turnado}\n`;
-    if (nuevoRegistro.vencimiento) respuesta += `• Fecha: ${formatearFechaConDia(nuevoRegistro.vencimiento)}\n`;
-    if (nuevoRegistro.horaReunion) respuesta += `• Hora: ${nuevoRegistro.horaReunion}`;
+    const textoPregunta =
+        `${formatearFichaPendiente(nuevoRegistro)}\n\n` +
+        `¿Qué prioridad y a quién deseas asignar [${nuevoRegistro.folio}]?`;
 
-    return respuesta.trim();
+    await enviarMensajeTelegram(
+        chatId,
+        textoPregunta,
+        undefined,
+        construirTecladoConfiguracionInicial(nuevoRegistro.folio)
+    );
 }
 
-async function actualizarRegistroDesdeTelegram(textoOriginal) {
-    const matchFolio = textoOriginal.match(/\b((?:ACT|REU)-\d+)\b/i);
-    if (!matchFolio) {
-        return "⚠️ Indica el folio a modificar. Ejemplo:\nActualizar ACT-018 prioridad alta a Raul";
+async function manejarCallbackTelegram(cb) {
+    const chatId = String(cb.message.chat.id);
+    const messageId = cb.message.message_id;
+    const dataCb = cb.data || '';
+
+    if (chatId !== String(TELEGRAM_CHAT_ID)) {
+        await responderCallback(cb.id, 'No autorizado');
+        return;
     }
 
-    const folio = matchFolio[1].toUpperCase();
-    const registro = await Pendiente.findOne({ folio });
+    if (dataCb.startsWith('fin:')) {
+        const folio = dataCb.split(':')[1];
+        const doc = await Pendiente.findOneAndUpdate(
+            { folio },
+            { finalizado: true, fechaFinalizacion: new Date() },
+            { new: true }
+        );
 
-    if (!registro) {
-        return `⚠️ No encontré ningún registro con el folio ${folio}.`;
+        await responderCallback(cb.id, doc ? `${folio} finalizado` : 'No encontrado');
+        if (doc) {
+            await editarMensajeTelegram(
+                chatId,
+                messageId,
+                `✅ [${doc.folio}] ${doc.incidente}\nMarcado como finalizado.`
+            );
+        }
+        return;
     }
 
-    const matchPrioridad = textoOriginal.match(/\b(?:prioridad\s+)?(alta|media|baja)\b/i);
-    if (matchPrioridad) {
-        const p = matchPrioridad[1].toLowerCase();
-        registro.prioridad = p.charAt(0).toUpperCase() + p.slice(1);
+    if (dataCb.startsWith('pr:')) {
+        const [, folio, nuevaPrioridad] = dataCb.split(':');
+        const doc = await Pendiente.findOneAndUpdate(
+            { folio },
+            { prioridad: nuevaPrioridad },
+            { new: true }
+        );
+
+        await responderCallback(cb.id, `Prioridad: ${nuevaPrioridad}`);
+        if (doc) {
+            await editarMensajeTelegram(
+                chatId,
+                messageId,
+                `${formatearFichaPendiente(doc)}\n\nPrioridad actualizada a ${nuevaPrioridad}. Selecciona a quién asignar o ajusta prioridad:`,
+                construirTecladoConfiguracionInicial(doc.folio)
+            );
+        }
+        return;
     }
 
-    const matchFecha = textoOriginal.match(/\b(\d{4}-\d{2}-\d{2})\b/);
-    if (matchFecha) {
-        registro.vencimiento = matchFecha[1];
+    if (dataCb.startsWith('ma:')) {
+        const folio = dataCb.split(':')[1];
+        await responderCallback(cb.id, 'Selecciona responsable');
+        await editarMensajeTelegram(
+            chatId,
+            messageId,
+            `Selecciona a quién asignar [${folio}]:`,
+            construirTecladoConfiguracionInicial(folio)
+        );
+        return;
     }
 
-    const matchHora = textoOriginal.match(/\b(\d{1,2}:\d{2})\b/);
-    if (matchHora) {
-        registro.horaReunion = matchHora[1].padStart(5, '0');
-    }
+    if (dataCb.startsWith('sa:')) {
+        const [, folio, idxStr] = dataCb.split(':');
+        const persona = INDICE_A_PERSONA[parseInt(idxStr, 10)];
 
-    for (const persona of PERSONAL_BOT) {
-        const regexPersona = new RegExp(`\\b${persona}\\b`, 'i');
-        if (regexPersona.test(textoOriginal)) {
-            registro.turnado = persona;
-            break;
+        if (!persona) {
+            await responderCallback(cb.id, 'Persona no válida');
+            return;
+        }
+
+        const doc = await Pendiente.findOneAndUpdate(
+            { folio },
+            { turnado: persona },
+            { new: true }
+        );
+
+        await responderCallback(cb.id, `Asignado a ${persona}`);
+        if (doc) {
+            await editarMensajeTelegram(
+                chatId,
+                messageId,
+                `${formatearFichaPendiente(doc)}\n\nAsignado a ${persona}. Puedes seguir ajustando o finalizar:`,
+                construirTecladoConfiguracionInicial(doc.folio)
+            );
         }
     }
-
-    await registro.save();
-
-    return (
-        `✏️ Registro ${folio} actualizado:\n\n` +
-        `• Tema: ${registro.incidente}\n` +
-        `• Prioridad: ${registro.prioridad}\n` +
-        `• Asignado a: ${registro.turnado || 'Sin asignar'}` +
-        (registro.vencimiento ? `\n• Fecha: ${formatearFechaConDia(registro.vencimiento)}` : '') +
-        (registro.horaReunion ? `\n• Hora: ${registro.horaReunion}` : '')
-    );
 }
 
 async function procesarMensajeTelegram(msg) {
@@ -751,15 +876,8 @@ async function procesarMensajeTelegram(msg) {
         .trim();
 
     try {
-        if (/^(actualizar|editar|asignar|cambiar|modificar)\b/.test(textoNorm)) {
-            const respAct = await actualizarRegistroDesdeTelegram(texto);
-            await enviarMensajeTelegram(chatId, respAct);
-            return;
-        }
-
         if (/^(agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm)) {
-            const confirmacion = await crearRegistroDesdeTelegram(texto);
-            await enviarMensajeTelegram(chatId, confirmacion);
+            await crearRegistroDesdeTelegram(chatId, texto);
             return;
         }
 
@@ -770,8 +888,7 @@ async function procesarMensajeTelegram(msg) {
             /que actividades/.test(textoNorm) ||
             /actividades hay/.test(textoNorm)
         ) {
-            const lista = await construirListaPendientesDetallada();
-            await enviarMensajeTelegram(chatId, lista);
+            await enviarPendientesConBotones(chatId);
             return;
         }
 
@@ -791,11 +908,9 @@ async function procesarMensajeTelegram(msg) {
         await enviarMensajeTelegram(
             chatId,
             `🤖 Comandos disponibles:\n\n` +
-            `• Consultar pendientes: "¿Qué pendientes hay?" o "/pendientes"\n` +
-            `• Consultar agenda: "¿Qué reuniones tengo?" o "/agenda"\n` +
-            `• Agendar con detalles: "Agendame actividad: Revisar firewall, prioridad alta, Raul"\n` +
-            `• Agendar reunión: "Agendame reunion: Junta UTIC, 2026-12-18, 10:30, Raul"\n` +
-            `• Modificar folio: "Actualizar ACT-018 prioridad alta a Raul"`
+            `• Agendar: "Agendame esta actividad: Revisar red" (luego elige prioridad y responsable con botones)\n` +
+            `• Ver pendientes con botones: "¿Qué pendientes hay?" o "/pendientes"\n` +
+            `• Ver agenda: "¿Qué reuniones tengo?" o "/agenda"`
         );
     } catch (err) {
         console.error("🔴 Error procesando mensaje de Telegram:", err);
@@ -820,7 +935,9 @@ async function iniciarPollingTelegram() {
             if (data.ok && Array.isArray(data.result)) {
                 for (const update of data.result) {
                     offsetTelegram = update.update_id + 1;
-                    if (update.message) {
+                    if (update.callback_query) {
+                        await manejarCallbackTelegram(update.callback_query);
+                    } else if (update.message) {
                         await procesarMensajeTelegram(update.message);
                     }
                 }
@@ -832,8 +949,23 @@ async function iniciarPollingTelegram() {
     }
 }
 
-async function enviarNotificacionTelegramAutomatica() {
+async function enviarNotificacionTelegramAutomatica(forzarManual = false) {
     try {
+        const ahora = new Date();
+        const opcionesZona = { timeZone: 'America/Mexico_City' };
+        const horaLocal = parseInt(
+            new Intl.DateTimeFormat('en-US', { ...opcionesZona, hour: '2-digit', hour12: false }).format(ahora),
+            10
+        );
+        const diaTexto = new Intl.DateTimeFormat('en-US', { ...opcionesZona, weekday: 'short' }).format(ahora);
+        const esDiaLaboral = !['Sat', 'Sun'].includes(diaTexto);
+        const dentroDelHorario = horaLocal >= 7 && horaLocal <= 21;
+
+        if (!forzarManual && (!esDiaLaboral || !dentroDelHorario)) {
+            console.log(`⏭️ Fuera del horario de notificaciones (L-V 07:00-21:00). Hora local: ${horaLocal}:00 (${diaTexto})`);
+            return;
+        }
+
         const mensaje = await construirReporteAgendaMarkdown();
         const data = await enviarMensajeTelegram(TELEGRAM_CHAT_ID, mensaje, 'Markdown');
 
@@ -849,19 +981,24 @@ async function enviarNotificacionTelegramAutomatica() {
 
 app.post('/api/forzar-telegram', async (req, res) => {
     try {
-        await enviarNotificacionTelegramAutomatica();
+        await enviarNotificacionTelegramAutomatica(true);
         res.json({ exito: true, mensaje: "Envío de Telegram ejecutado manualmente." });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
 });
 
-// Programar tarea con node-cron: De lunes a viernes (1-5) en el minuto 0 de cada hora
-cron.schedule('0 * * * 1-5', () => {
-    console.log("⏰ Ejecutando tarea programada: Notificación de Telegram (Lunes a Viernes)");
-    enviarNotificacionTelegramAutomatica();
-});
-
+// Programar tarea con node-cron: De lunes a viernes (1-5), de 7:00 a 21:00 hrs, en el minuto 0
+cron.schedule(
+    '0 7-21 * * 1-5',
+    () => {
+        console.log("⏰ Ejecutando tarea programada: Notificación de Telegram (L-V 07:00 a 21:00)");
+        enviarNotificacionTelegramAutomatica(false);
+    },
+    {
+        timezone: 'America/Mexico_City'
+    }
+);
 // ==========================================
 // RUTA COMODÍN Y ARRANQUE
 // ==========================================
