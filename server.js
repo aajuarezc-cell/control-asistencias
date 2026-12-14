@@ -614,7 +614,7 @@ function construirTecladoAccionesPendiente(item) {
     };
 }
 
-// Orden para borrador: Tema, Fecha/Hora, Prioridad, Asignar, Asunto, Listo / Guardar, Cancelar
+// Orden para borrador: Fecha/Hora, Prioridad, Asignar, Asunto, Listo / Guardar, Cancelar
 function construirTecladoBorrador(folioTemp) {
     const filas = [
         [
@@ -634,10 +634,7 @@ function construirTecladoBorrador(folioTemp) {
     }
 
     filas.push([
-        { text: '📌 Tema', callback_data: `te:${folioTemp}` },
-        { text: '📅 Fecha / Hora', callback_data: `fh:${folioTemp}` }
-    ]);
-    filas.push([
+        { text: '📅 Fecha / Hora', callback_data: `fh:${folioTemp}` },
         { text: '📝 Asunto', callback_data: `as:${folioTemp}` }
     ]);
     filas.push([{ text: '💾 Listo / Guardar', callback_data: `gbo:${folioTemp}` }]);
@@ -937,18 +934,6 @@ async function manejarCallbackTelegram(cb) {
                     `✅ [${doc.folio}] ${doc.incidente}\nMarcado como finalizado.`
                 );
             }
-            return;
-        }
-
-        if (dataCb.startsWith('te:')) {
-            const folio = dataCb.split(':')[1];
-            esperandoTemaPorChat.set(chatId, { folio, messageId });
-            await responderCallback(cb.id, `Escribe el tema para ${folio}`);
-            await enviarMensajeTelegram(
-                chatId,
-                `1️⃣ Escribe el *tema* para *[${folio}]*:`,
-                'Markdown'
-            );
             return;
         }
 
