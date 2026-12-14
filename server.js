@@ -549,7 +549,7 @@ function construirTecladoAccionesPendiente(item) {
     };
 }
 
-// Orden para borrador antes de guardar: 1. Prioridad, 2. Asignar, 3. Asunto, 4. Listo / Guardar
+// Orden para borrador antes de guardar: 1. Prioridad, 2. Asignar, 3. Asunto, 4. Listo / Guardar, 5. Cancelar
 function construirTecladoBorrador(folioTemp) {
     const filas = [
         [
@@ -570,6 +570,7 @@ function construirTecladoBorrador(folioTemp) {
 
     filas.push([{ text: '📝 Asunto', callback_data: `as:${folioTemp}` }]);
     filas.push([{ text: '💾 Listo / Guardar', callback_data: `gbo:${folioTemp}` }]);
+    filas.push([{ text: '🗑️ Cancelar', callback_data: `cbo:${folioTemp}` }]);
 
     return { inline_keyboard: filas };
 }
@@ -793,6 +794,18 @@ async function guardarBorradorEnMongo(chatId, messageId, cbId) {
     );
 }
 
+async function cancelarBorrador(chatId, messageId, cbId) {
+    borradoresPendientesPorChat.delete(chatId);
+    esperandoAsuntoPorChat.delete(chatId);
+
+    await responderCallback(cbId, 'Borrador cancelado');
+    await editarMensajeTelegram(
+        chatId,
+        messageId,
+        `🗑️ Borrador descartado. No se guardó en la base de datos.`
+    );
+}
+
 async function manejarCallbackTelegram(cb) {
     try {
         if (!cb || !cb.message || !cb.message.chat) return;
@@ -803,6 +816,12 @@ async function manejarCallbackTelegram(cb) {
 
         if (chatId !== String(TELEGRAM_CHAT_ID)) {
             await responderCallback(cb.id, 'No autorizado');
+            return;
+        }
+
+        // Cancelar borrador antes de guardar
+        if (dataCb.startsWith('cbo:')) {
+            await cancelarBorrador(chatId, messageId, cb.id);
             return;
         }
 
