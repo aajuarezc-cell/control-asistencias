@@ -11,6 +11,7 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Manejadores globales para evitar cierres inesperados en Render
 process.on('uncaughtException', (err) => {
     console.error('🔴 Error no capturado:', err);
 });
@@ -19,11 +20,18 @@ process.on('unhandledRejection', (reason, promise) => {
     console.error('🔴 Promesa rechazada no manejada:', reason);
 });
 
+// ==========================================
+// CONEXIÓN A MONGODB
+// ==========================================
 const MONGO_URI = process.env.MONGO_URI || 'mongodb+srv://tu_usuario:tu_password@cluster.mongodb.net/control_asistencias?retryWrites=true&w=majority';
 
 mongoose.connect(MONGO_URI)
 .then(() => console.log("🟢 Conectado exitosamente a MongoDB"))
 .catch(err => console.error("🔴 Error conectando a MongoDB:", err));
+
+// ==========================================
+// MODELOS DE MONGOOSE
+// ==========================================
 
 const pendienteSchema = new mongoose.Schema({
     folio: { type: String, required: true, unique: true },
@@ -46,7 +54,6 @@ const pendienteSchema = new mongoose.Schema({
 });
 const Pendiente = mongoose.model('Pendiente', pendienteSchema);
 
-// Esquema actualizado con el campo 'motivo'
 const asistenciaSchema = new mongoose.Schema({
     personal: String,
     fecha: String,
@@ -86,6 +93,10 @@ const notaLibreSchema = new mongoose.Schema({
 });
 const NotaLibre = mongoose.model('NotaLibre', notaLibreSchema);
 
+// ==========================================
+// RUTAS API: PENDIENTES / AGENDA / ACTIVIDADES
+// ==========================================
+
 app.get('/api/pendientes', async (req, res) => {
     try {
         const items = await Pendiente.find();
@@ -106,7 +117,7 @@ app.post('/api/pendientes', async (req, res) => {
         if (ultimo && ultimo.folio) {
             const partes = ultimo.folio.split('-');
             if (partes.length === 2) {
-                const num = parseInt(partes[1]);
+                const num = parseInt(partes[1], 10);
                 if (!isNaN(num)) siguienteNum = num + 1;
             }
         }
@@ -211,6 +222,10 @@ app.delete('/api/pendientes/vaciar-finalizados/:tipo', async (req, res) => {
     }
 });
 
+// ==========================================
+// RUTAS API: ASISTENCIAS
+// ==========================================
+
 app.get('/api/asistencias', async (req, res) => {
     try {
         const registros = await Asistencia.find();
@@ -237,6 +252,10 @@ app.post('/api/asistencias', async (req, res) => {
         res.status(500).json({ error: e.message });
     }
 });
+
+// ==========================================
+// RUTAS API: VACACIONES
+// ==========================================
 
 app.get('/api/vacaciones', async (req, res) => {
     try {
@@ -313,6 +332,10 @@ app.delete('/api/vacaciones/:id', async (req, res) => {
         res.status(500).json({ error: e.message });
     }
 });
+
+// ==========================================
+// RUTAS API: ÁREAS Y NOTAS LIBRES
+// ==========================================
 
 app.get('/api/areas', async (req, res) => {
     try {
@@ -404,59 +427,277 @@ app.delete('/api/notas-libres/:id', async (req, res) => {
     }
 });
 
-async function enviarNotificacionTelegramAutomatica() {
-    const botToken = "8693041611:AAEQOOZFCDYLEALj3UY4Sh6xpunztRWt54A";
-    const chatId = "7091534524";
+// ==========================================
+// TELEGRAM: ENVÍO AUTOMÁTICO, MANUAL Y BOT INTERACTIVO
+// ==========================================
+
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "8693041611:AAEQOOZFCDYLEALj3UY4Sh6xpunztRWt54A";
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "7091534524";
+const TELEGRAM_API_URL = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}`;
+
+const PERSONAL_BOT = [
+    "Titular", "Israel", "Nohemi", "Joel", "Nelson", "Rafael",
+    "Itzel", "Ricardo", "Javier", "Christian", "Rosa Angeles",
+    "Martin", "Emanuel", "Roberto", "Raul"
+];
+
+function formatearFechaConDia(fechaStr) {
+    if (!fechaStr) return 'Sin fecha';
+    const partes = fechaStr.split('-');
+    if (partes.length === 3) {
+        const fechaObj = new Date(parseInt(partes[0], 10), parseInt(partes[1], 10) - 1, parseInt(partes[2], 10));
+        const diaSemana = fechaObj.toLocaleDateString('es-ES', { weekday: 'long' });
+        return `${diaSemana} ${fechaStr}`;
+    }
+    return fechaStr;
+}
+
+async function enviarMensajeTelegram(chatId, texto, parseMode = undefined) {
+    const body = { chat_id: chatId, text: texto };
+    if (parseMode) body.parse_mode = parseMode;
+
+    const response = await fetch(`${TELEGRAM_API_URL}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    });
+    return response.json();
+}
+
+async function construirReporteAgendaMarkdown() {
+    const pendientes = await Pendiente.find({ finalizado: false });
+    const reunionesActivas = pendientes.filter(p => p.tipo === 'Reunión');
+    const actividadesAlta = pendientes.filter(p => p.tipo !== 'Reunión' && p.prioridad === 'Alta');
+
+    let mensaje = `🔔 *Agenda ejecutiva de actividades*\n\n`;
+
+    mensaje += `📅 *Reuniones Activas (${reunionesActivas.length}):*\n`;
+    if (reunionesActivas.length > 0) {
+        reunionesActivas.forEach(r => {
+            const fechaFormateada = formatearFechaConDia(r.vencimiento);
+            const horaInfo = r.horaReunion ? ` a las *${r.horaReunion}*` : '';
+            mensaje += `• [${r.folio}] ${r.incidente} (${fechaFormateada}${horaInfo})\n\n`;
+        });
+    } else {
+        mensaje += `• Ninguna\n\n`;
+    }
+
+    mensaje += `🚨 *Actividades de Prioridad Alta (${actividadesAlta.length}):*\n`;
+    if (actividadesAlta.length > 0) {
+        actividadesAlta.forEach(a => {
+            mensaje += `• [${a.folio}] ${a.incidente} - Asignado a: *${a.turnado || 'General'}*\n\n`;
+        });
+    } else {
+        mensaje += `• Ninguna\n\n`;
+    }
+
+    return mensaje.trim();
+}
+
+async function construirListaPendientesDetallada() {
+    const pendientes = await Pendiente.find({ finalizado: false });
+    const actividades = pendientes.filter(p => p.tipo !== 'Reunión');
+
+    if (actividades.length === 0) {
+        return `✅ No tienes actividades pendientes activas en este momento.`;
+    }
+
+    let mensaje = `📋 Actividades Pendientes Activas (${actividades.length}):\n\n`;
+    actividades.forEach(act => {
+        const prio = act.prioridad || 'Media';
+        const asignado = act.turnado || 'Sin asignar';
+        mensaje += `• [${act.folio}] (${prio}) ${act.incidente} — Turnado a: ${asignado}\n`;
+    });
+
+    return mensaje.trim();
+}
+
+async function crearRegistroDesdeTelegram(textoOriginal) {
+    let limpio = textoOriginal.trim();
+
+    const esReunion = /\b(reunion|reunión|junta)\b/i.test(limpio);
+    const tipo = esReunion ? 'Reunión' : 'Actividad';
+
+    limpio = limpio
+        .replace(/^(?:por\s+favor\s+)?(?:ag[eé]ndame|agrega|crea|anota|registra|pon)\s+(?:esta\s+|una\s+|la\s+)?(?:actividad|reuni[oó]n|junta|pendiente)?\s*:?\s*/i, '')
+        .trim();
+
+    if (!limpio) {
+        return "⚠️ No alcancé a leer la descripción. Ejemplo:\nagendame esta actividad: Revisar respaldos de UTIC prioridad alta a Raul";
+    }
+
+    let prioridad = 'Media';
+    const matchPrioridad = limpio.match(/\bprioridad\s+(alta|media|baja)\b/i);
+    if (matchPrioridad) {
+        const p = matchPrioridad[1].toLowerCase();
+        prioridad = p.charAt(0).toUpperCase() + p.slice(1);
+        limpio = limpio.replace(matchPrioridad[0], '').trim();
+    }
+
+    let vencimiento = '';
+    const matchFechaIso = limpio.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+    if (matchFechaIso) {
+        vencimiento = matchFechaIso[1];
+        limpio = limpio.replace(matchFechaIso[0], '').trim();
+    }
+
+    let horaReunion = '';
+    const matchHora = limpio.match(/\b(?:a\s+las\s+)?(\d{1,2}:\d{2})\b/i);
+    if (matchHora) {
+        horaReunion = matchHora[1].padStart(5, '0');
+        limpio = limpio.replace(matchHora[0], '').trim();
+    }
+
+    let turnado = '';
+    for (const persona of PERSONAL_BOT) {
+        const regexPersona = new RegExp(`\\b(?:a|para|turnado\\s+a|asignado\\s+a)?\\s*${persona}\\b`, 'i');
+        if (regexPersona.test(limpio)) {
+            turnado = persona;
+            limpio = limpio.replace(new RegExp(`\\b(?:turnado\\s+a|asignado\\s+a|para|a)\\s+${persona}\\b`, 'i'), '').trim();
+            break;
+        }
+    }
+
+    limpio = limpio
+        .replace(/\s+(?:para\s+el|el\s+d[ií]a|con\s+prioridad)\s*$/i, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+
+    const prefijo = tipo === 'Reunión' ? 'REU' : 'ACT';
+    const ultimo = await Pendiente.findOne({ tipo: tipo === 'Reunión' ? 'Reunión' : { $ne: 'Reunión' } }).sort({ _id: -1 });
+
+    let siguienteNum = 1;
+    if (ultimo && ultimo.folio) {
+        const partes = ultimo.folio.split('-');
+        if (partes.length === 2) {
+            const num = parseInt(partes[1], 10);
+            if (!isNaN(num)) siguienteNum = num + 1;
+        }
+    }
+    const folioGenerado = `${prefijo}-${String(siguienteNum).padStart(3, '0')}`;
+
+    const nuevoRegistro = new Pendiente({
+        folio: folioGenerado,
+        tipo,
+        incidente: limpio,
+        turnado: tipo === 'Reunión' ? '' : turnado,
+        vencimiento,
+        horaReunion,
+        observaciones: 'Creado desde Telegram',
+        prioridad,
+        finalizado: false
+    });
+
+    await nuevoRegistro.save();
+
+    let respuesta = `✅ ${tipo} registrada con éxito\n\n`;
+    respuesta += `• Folio: ${nuevoRegistro.folio}\n`;
+    respuesta += `• Descripción: ${nuevoRegistro.incidente}\n`;
+    respuesta += `• Prioridad: ${nuevoRegistro.prioridad}\n`;
+    if (nuevoRegistro.turnado) respuesta += `• Turnado a: ${nuevoRegistro.turnado}\n`;
+    if (nuevoRegistro.vencimiento) respuesta += `• Fecha: ${formatearFechaConDia(nuevoRegistro.vencimiento)}\n`;
+    if (nuevoRegistro.horaReunion) respuesta += `• Hora: ${nuevoRegistro.horaReunion}`;
+
+    return respuesta.trim();
+}
+
+async function procesarMensajeTelegram(msg) {
+    if (!msg || !msg.text || !msg.chat) return;
+
+    const chatId = String(msg.chat.id);
+    if (chatId !== String(TELEGRAM_CHAT_ID)) {
+        console.warn(`⚠️ Mensaje ignorado de chat no autorizado: ${chatId}`);
+        return;
+    }
+
+    const texto = msg.text.trim();
+    const textoNorm = texto
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[¿?¡!]/g, '')
+        .trim();
 
     try {
-        const pendientes = await Pendiente.find({ finalizado: false });
-        
-        const reunionesActivas = pendientes.filter(p => p.tipo === 'Reunión');
-        const actividadesAlta = pendientes.filter(p => p.tipo !== 'Reunión' && p.prioridad === 'Alta');
+        if (/^(agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm)) {
+            const confirmacion = await crearRegistroDesdeTelegram(texto);
+            await enviarMensajeTelegram(chatId, confirmacion);
+            return;
+        }
 
-        let mensaje = `🔔 *Agenda ejecutiva de actividades*\n\n`;
+        if (
+            textoNorm === '/pendientes' ||
+            textoNorm === '/actividades' ||
+            /pendientes/.test(textoNorm) ||
+            /que actividades/.test(textoNorm) ||
+            /actividades hay/.test(textoNorm)
+        ) {
+            const lista = await construirListaPendientesDetallada();
+            await enviarMensajeTelegram(chatId, lista);
+            return;
+        }
 
-        mensaje += `📅 *Reuniones Activas (${reunionesActivas.length}):*\n`;
-        if (reunionesActivas.length > 0) {
-            reunionesActivas.forEach(r => {
-                let fechaFormateada = r.vencimiento || 'Sin fecha';
-                if (r.vencimiento) {
-                    const partes = r.vencimiento.split('-');
-                    if (partes.length === 3) {
-                        const fechaObj = new Date(parseInt(partes[0]), parseInt(partes[1]) - 1, parseInt(partes[2]));
-                        const opciones = { weekday: 'long' };
-                        const diaSemana = fechaObj.toLocaleDateString('es-ES', opciones);
-                        fechaFormateada = `${diaSemana} ${r.vencimiento}`;
+        if (
+            textoNorm === '/agenda' ||
+            textoNorm === '/resumen' ||
+            textoNorm === '/alta' ||
+            /reunion/.test(textoNorm) ||
+            /agenda/.test(textoNorm) ||
+            /prioridad alta/.test(textoNorm)
+        ) {
+            const reporte = await construirReporteAgendaMarkdown();
+            await enviarMensajeTelegram(chatId, reporte, 'Markdown');
+            return;
+        }
+
+        await enviarMensajeTelegram(
+            chatId,
+            `🤖 Puedo ayudarte con tu agenda desde aquí:\n\n` +
+            `• Pregunta: "¿Qué pendientes hay?" o "/pendientes"\n` +
+            `• Pregunta: "¿Qué reuniones tengo?" o "/agenda"\n` +
+            `• Agenda: "Agendame esta actividad: Revisar firewall prioridad alta a Raul"\n` +
+            `• Agenda: "Agendame reunion: Junta UTIC 2026-12-18 a las 10:30"`
+        );
+    } catch (err) {
+        console.error("🔴 Error procesando mensaje de Telegram:", err);
+        await enviarMensajeTelegram(chatId, "❌ Ocurrió un error al consultar o guardar en la base de datos.");
+    }
+}
+
+let offsetTelegram = 0;
+let pollingActivo = false;
+
+async function iniciarPollingTelegram() {
+    if (pollingActivo) return;
+    pollingActivo = true;
+    console.log("🤖 Bot interactivo de Telegram escuchando mensajes...");
+
+    while (true) {
+        try {
+            const url = `${TELEGRAM_API_URL}/getUpdates?offset=${offsetTelegram}&timeout=25`;
+            const response = await fetch(url);
+            const data = await response.json();
+
+            if (data.ok && Array.isArray(data.result)) {
+                for (const update of data.result) {
+                    offsetTelegram = update.update_id + 1;
+                    if (update.message) {
+                        await procesarMensajeTelegram(update.message);
                     }
                 }
-                const horaInfo = r.horaReunion ? ` a las *${r.horaReunion}*` : '';
-                mensaje += `• [${r.folio}] ${r.incidente} (${fechaFormateada}${horaInfo})\n\n`;
-            });
-        } else {
-            mensaje += `• Ninguna\n\n`;
+            }
+        } catch (err) {
+            console.error("🔴 Error en polling de Telegram:", err.message);
+            await new Promise(resolve => setTimeout(resolve, 5000));
         }
+    }
+}
 
-        mensaje += `🚨 *Actividades de Prioridad Alta (${actividadesAlta.length}):*\n`;
-        if (actividadesAlta.length > 0) {
-            actividadesAlta.forEach(a => {
-                mensaje += `• [${a.folio}] ${a.incidente} - Asignado a: *${a.turnado || 'General'}*\n\n`;
-            });
-        } else {
-            mensaje += `• Ninguna\n\n`;
-        }
+async function enviarNotificacionTelegramAutomatica() {
+    try {
+        const mensaje = await construirReporteAgendaMarkdown();
+        const data = await enviarMensajeTelegram(TELEGRAM_CHAT_ID, mensaje, 'Markdown');
 
-        const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                chat_id: chatId,
-                text: mensaje,
-                parse_mode: 'Markdown'
-            })
-        });
-
-        const data = await response.json();
         if (data.ok) {
             console.log("✅ Notificación automática de Telegram enviada con éxito.");
         } else {
@@ -476,10 +717,15 @@ app.post('/api/forzar-telegram', async (req, res) => {
     }
 });
 
+// Programar tarea con node-cron: De lunes a viernes (1-5) en el minuto 0 de cada hora
 cron.schedule('0 * * * 1-5', () => {
     console.log("⏰ Ejecutando tarea programada: Notificación de Telegram (Lunes a Viernes)");
     enviarNotificacionTelegramAutomatica();
 });
+
+// ==========================================
+// RUTA COMODÍN Y ARRANQUE
+// ==========================================
 
 app.get('*', (req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'index.html'));
@@ -487,4 +733,5 @@ app.get('*', (req, res) => {
 
 app.listen(PORT, () => {
     console.log(`🚀 Servidor corriendo en http://localhost:${PORT}`);
+    iniciarPollingTelegram();
 });
