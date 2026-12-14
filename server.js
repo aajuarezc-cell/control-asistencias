@@ -450,10 +450,22 @@ PERSONAL_BOT.forEach((persona, idx) => {
 
 // Borradores en memoria antes de guardar definitivamente en MongoDB al presionar "Listo / Guardar"
 const borradoresPendientesPorChat = new Map();
-// Estado temporal para esperar el texto del asunto/descripción
-const esperandoAsuntoPorChat = new Map();
-// Estado temporal para esperar fecha y/o horario
+// Estados temporales guiados por chatId
+const esperandoTemaPorChat = new Map();
 const esperandoFechaHoraPorChat = new Map();
+const esperandoAsuntoPorChat = new Map();
+
+function limpiarEstadosDeChat(chatId) {
+    borradoresPendientesPorChat.delete(chatId);
+    esperandoTemaPorChat.delete(chatId);
+    esperandoFechaHoraPorChat.delete(chatId);
+    esperandoAsuntoPorChat.delete(chatId);
+}
+
+function obtenerHoyMexicoIso() {
+    const mx = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+    return `${mx.getFullYear()}-${String(mx.getMonth() + 1).padStart(2, '0')}-${String(mx.getDate()).padStart(2, '0')}`;
+}
 
 function extraerFechaYHoraDeTexto(texto) {
     let vencimiento = '';
@@ -484,8 +496,7 @@ function extraerFechaYHoraDeTexto(texto) {
         vencimiento = `${mx.getFullYear()}-${String(mx.getMonth() + 1).padStart(2, '0')}-${String(mx.getDate()).padStart(2, '0')}`;
         restante = restante.replace(/\bma[ñn]ana(?:\s+\d{1,2})?\b/i, ' ').trim();
     } else if (!vencimiento && /\bhoy\b/.test(norm)) {
-        const mx = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
-        vencimiento = `${mx.getFullYear()}-${String(mx.getMonth() + 1).padStart(2, '0')}-${String(mx.getDate()).padStart(2, '0')}`;
+        vencimiento = obtenerHoyMexicoIso();
         restante = restante.replace(/\bhoy\b/i, ' ').trim();
     }
 
@@ -603,7 +614,7 @@ function construirTecladoAccionesPendiente(item) {
     };
 }
 
-// Orden para borrador antes de guardar: 1. Prioridad, 2. Asignar, 3. Fecha/Hora y Asunto, 4. Listo / Guardar, 5. Cancelar
+// Orden para borrador: Tema, Fecha/Hora, Prioridad, Asignar, Asunto, Listo / Guardar, Cancelar
 function construirTecladoBorrador(folioTemp) {
     const filas = [
         [
@@ -623,7 +634,10 @@ function construirTecladoBorrador(folioTemp) {
     }
 
     filas.push([
-        { text: '📅 Fecha / Hora', callback_data: `fh:${folioTemp}` },
+        { text: '📌 Tema', callback_data: `te:${folioTemp}` },
+        { text: '📅 Fecha / Hora', callback_data: `fh:${folioTemp}` }
+    ]);
+    filas.push([
         { text: '📝 Asunto', callback_data: `as:${folioTemp}` }
     ]);
     filas.push([{ text: '💾 Listo / Guardar', callback_data: `gbo:${folioTemp}` }]);
@@ -662,19 +676,31 @@ async function construirReporteAgendaMarkdown() {
     return mensaje.trim();
 }
 
-async function enviarPendientesConBotones(chatId) {
-    const pendientes = await Pendiente.find({ finalizado: false });
+async function enviarPendientesConBotones(chatId, soloHoy = false) {
+    const hoyIso = obtenerHoyMexicoIso();
+    const basePendientes = await Pendiente.find({ finalizado: false });
+    const pendientes = soloHoy
+        ? basePendientes.filter(p => p.vencimiento === hoyIso)
+        : basePendientes;
+
     const reuniones = pendientes.filter(p => p.tipo === 'Reunión');
     const actividades = pendientes.filter(p => p.tipo !== 'Reunión');
 
     if (reuniones.length === 0 && actividades.length === 0) {
-        await enviarMensajeTelegram(chatId, `✅ No tienes pendientes ni reuniones activas en este momento.`);
+        await enviarMensajeTelegram(
+            chatId,
+            soloHoy
+                ? `✅ No tienes reuniones ni actividades programadas para hoy (${formatearFechaConDia(hoyIso)}).`
+                : `✅ No tienes pendientes ni reuniones activas en este momento.`
+        );
         return;
     }
 
     await enviarMensajeTelegram(
         chatId,
-        `📋 Pendientes Activos (${reuniones.length} en Agenda / ${actividades.length} Actividades):`
+        soloHoy
+            ? `📅 Actividades y Reuniones de Hoy (${formatearFechaConDia(hoyIso)}) — ${reuniones.length} Reuniones / ${actividades.length} Actividades:`
+            : `📋 Pendientes Activos (${reuniones.length} en Agenda / ${actividades.length} Actividades):`
     );
 
     const todos = [...reuniones, ...actividades];
@@ -711,22 +737,49 @@ async function obtenerSiguienteFolio(tipo) {
 }
 
 async function prepararBorradorDesdeTelegram(chatId, textoOriginal) {
-    let limpio = textoOriginal.trim();
-
-    const esReunion = /\b(reunion|reunión|junta)\b/i.test(limpio);
-    const tipo = esReunion ? 'Reunión' : 'Actividad';
-
-    limpio = limpio
-        .replace(/^(?:por\s+favor\s+)?(?:agendar|ag[eé]ndame|agenda|agrega|crea|anota|registra|pon)\s+(?:esta\s+|una\s+|la\s+|un\s+|el\s+)?(?:actividad|reuni[oó]n|junta|pendiente|tema)?\s*:?\s*/i, '')
+    const textoNorm = textoOriginal
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[¿?¡!]/g, '')
         .trim();
 
-    if (!limpio) {
+    const esReunion = /\b(reunion|junta)\b/.test(textoNorm);
+    const tipo = esReunion ? 'Reunión' : 'Actividad';
+
+    const soloComandoSinDetalle = /^(?:por\s+favor\s+)?(?:agendar|agendame|agenda|agrega|crea|anota|registra|pon)(?:\s+(?:esta\s+|una\s+|la\s+|un\s+|el\s+)?(?:actividad|reunion|junta|pendiente|tema))?\s*$/i.test(textoNorm);
+
+    const folioTemp = `BOR-${Date.now().toString().slice(-5)}`;
+
+    if (soloComandoSinDetalle) {
+        const borradorVacio = {
+            folio: folioTemp,
+            tipo,
+            incidente: 'Por definir',
+            turnado: '',
+            vencimiento: '',
+            horaReunion: '',
+            observaciones: 'Creado desde Telegram',
+            prioridad: 'Media',
+            finalizado: false
+        };
+
+        borradoresPendientesPorChat.set(chatId, borradorVacio);
+        esperandoTemaPorChat.set(chatId, { folio: folioTemp, messageId: null });
+
         await enviarMensajeTelegram(
             chatId,
-            "⚠️ Indica el tema de la actividad o reunión. Ejemplo:\nAgendar reunión mañana 15 a las 12 horas en CGMAIG"
+            `${formatearFichaPendiente(borradorVacio, true)}\n\n` +
+            `1️⃣ *Indica el tema* de la ${tipo.toLowerCase()} (luego te pediré *2. fecha y hora*, *3. prioridad*, *4. asignar* y *5. asunto*):`,
+            'Markdown',
+            construirTecladoBorrador(folioTemp)
         );
         return;
     }
+
+    let limpio = textoOriginal.trim()
+        .replace(/^(?:por\s+favor\s+)?(?:agendar|ag[eé]ndame|agenda|agrega|crea|anota|registra|pon)\s+(?:esta\s+|una\s+|la\s+|un\s+|el\s+)?(?:actividad|reuni[oó]n|junta|pendiente|tema)?\s*:?\s*/i, '')
+        .trim();
 
     let prioridad = 'Media';
     let turnado = '';
@@ -764,10 +817,9 @@ async function prepararBorradorDesdeTelegram(chatId, textoOriginal) {
         .trim();
 
     if (!tema) {
-        tema = tipo === 'Reunión' ? 'Reunión' : 'Actividad';
+        tema = 'Por definir';
     }
 
-    const folioTemp = `BOR-${Date.now().toString().slice(-5)}`;
     const borrador = {
         folio: folioTemp,
         tipo,
@@ -781,16 +833,23 @@ async function prepararBorradorDesdeTelegram(chatId, textoOriginal) {
     };
 
     borradoresPendientesPorChat.set(chatId, borrador);
-    esperandoFechaHoraPorChat.set(chatId, { folio: folioTemp, messageId: null });
 
-    const textoPregunta =
-        `${formatearFichaPendiente(borrador, true)}\n\n` +
-        `📅 *Indica la fecha y horario* (ej. \`2026-12-15 12:00\` o \`mañana a las 11 horas\`), ` +
-        `o ajusta prioridad, responsable y asunto con los botones; luego presiona *Listo / Guardar*:`;
+    if (tema === 'Por definir') {
+        esperandoTemaPorChat.set(chatId, { folio: folioTemp, messageId: null });
+    } else if (!vencimiento && !horaReunion) {
+        esperandoFechaHoraPorChat.set(chatId, { folio: folioTemp, messageId: null });
+    }
+
+    const siguientePasoTexto =
+        tema === 'Por definir'
+            ? `1️⃣ *Indica el tema* de la ${tipo.toLowerCase()}:`
+            : (!vencimiento && !horaReunion)
+                ? `2️⃣ *Indica la fecha y hora* (ej. \`2026-12-15 12:00\` o \`mañana a las 11 horas\`):`
+                : `Configura *Prioridad*, *Asignar* y *Asunto* con los botones; luego presiona *Listo / Guardar*:`;
 
     await enviarMensajeTelegram(
         chatId,
-        textoPregunta,
+        `${formatearFichaPendiente(borrador, true)}\n\n${siguientePasoTexto}`,
         'Markdown',
         construirTecladoBorrador(folioTemp)
     );
@@ -817,9 +876,7 @@ async function guardarBorradorEnMongo(chatId, messageId, cbId) {
     });
 
     await nuevoRegistro.save();
-    borradoresPendientesPorChat.delete(chatId);
-    esperandoAsuntoPorChat.delete(chatId);
-    esperandoFechaHoraPorChat.delete(chatId);
+    limpiarEstadosDeChat(chatId);
 
     await responderCallback(cbId, `Guardado como ${folioFinal}`);
     await editarMensajeTelegram(
@@ -831,9 +888,7 @@ async function guardarBorradorEnMongo(chatId, messageId, cbId) {
 }
 
 async function cancelarBorrador(chatId, messageId, cbId) {
-    borradoresPendientesPorChat.delete(chatId);
-    esperandoAsuntoPorChat.delete(chatId);
-    esperandoFechaHoraPorChat.delete(chatId);
+    limpiarEstadosDeChat(chatId);
 
     await responderCallback(cbId, 'Borrador cancelado');
     await editarMensajeTelegram(
@@ -856,19 +911,16 @@ async function manejarCallbackTelegram(cb) {
             return;
         }
 
-        // Cancelar borrador antes de guardar
         if (dataCb.startsWith('cbo:')) {
             await cancelarBorrador(chatId, messageId, cb.id);
             return;
         }
 
-        // Guardar borrador definitivo en MongoDB
         if (dataCb.startsWith('gbo:')) {
             await guardarBorradorEnMongo(chatId, messageId, cb.id);
             return;
         }
 
-        // Finalizar registro ya guardado en MongoDB
         if (dataCb.startsWith('fin:')) {
             const folio = dataCb.split(':')[1];
             const doc = await Pendiente.findOneAndUpdate(
@@ -888,33 +940,42 @@ async function manejarCallbackTelegram(cb) {
             return;
         }
 
-        // Solicitar fecha y horario
+        if (dataCb.startsWith('te:')) {
+            const folio = dataCb.split(':')[1];
+            esperandoTemaPorChat.set(chatId, { folio, messageId });
+            await responderCallback(cb.id, `Escribe el tema para ${folio}`);
+            await enviarMensajeTelegram(
+                chatId,
+                `1️⃣ Escribe el *tema* para *[${folio}]*:`,
+                'Markdown'
+            );
+            return;
+        }
+
         if (dataCb.startsWith('fh:')) {
             const folio = dataCb.split(':')[1];
             esperandoFechaHoraPorChat.set(chatId, { folio, messageId });
             await responderCallback(cb.id, `Escribe fecha y hora para ${folio}`);
             await enviarMensajeTelegram(
                 chatId,
-                `📅 Escribe la *fecha y horario* para *[${folio}]* (ejemplo: \`2026-12-15 12:00\` o \`mañana a las 11 horas\`):`,
+                `2️⃣ Escribe la *fecha y hora* para *[${folio}]* (ejemplo: \`2026-12-15 12:00\` o \`mañana a las 11 horas\`):`,
                 'Markdown'
             );
             return;
         }
 
-        // Solicitar texto de Asunto (aplica a borrador en memoria o folio guardado)
         if (dataCb.startsWith('as:')) {
             const folio = dataCb.split(':')[1];
             esperandoAsuntoPorChat.set(chatId, { folio, messageId });
             await responderCallback(cb.id, `Escribe el asunto para ${folio}`);
             await enviarMensajeTelegram(
                 chatId,
-                `📝 Escribe el *asunto / descripción* para *[${folio}]*:`,
+                `5️⃣ Escribe el *asunto / descripción* para *[${folio}]*:`,
                 'Markdown'
             );
             return;
         }
 
-        // Cambiar prioridad (en borrador o en MongoDB)
         if (dataCb.startsWith('pr:')) {
             const [, folio, nuevaPrioridad] = dataCb.split(':');
             const borrador = borradoresPendientesPorChat.get(chatId);
@@ -926,7 +987,7 @@ async function manejarCallbackTelegram(cb) {
                 await editarMensajeTelegram(
                     chatId,
                     messageId,
-                    `${formatearFichaPendiente(borrador, true)}\n\nPrioridad: ${nuevaPrioridad}. Continúa configurando o presiona *Listo / Guardar*:`,
+                    `${formatearFichaPendiente(borrador, true)}\n\n3️⃣ Prioridad: ${nuevaPrioridad}. Continúa con *Asignar*, *Asunto* o presiona *Listo / Guardar*:`,
                     construirTecladoBorrador(folio)
                 );
                 return;
@@ -950,7 +1011,6 @@ async function manejarCallbackTelegram(cb) {
             return;
         }
 
-        // Abrir menú de asignación para un folio guardado
         if (dataCb.startsWith('ma:')) {
             const folio = dataCb.split(':')[1];
             const filas = [];
@@ -972,13 +1032,12 @@ async function manejarCallbackTelegram(cb) {
             await editarMensajeTelegram(
                 chatId,
                 messageId,
-                `Selecciona a quién asignar [${folio}]:`,
+                `4️⃣ Selecciona a quién asignar [${folio}]:`,
                 { inline_keyboard: filas }
             );
             return;
         }
 
-        // Asignar persona (en borrador o en MongoDB)
         if (dataCb.startsWith('sa:')) {
             const [, folio, idxStr] = dataCb.split(':');
             const persona = INDICE_A_PERSONA[parseInt(idxStr, 10)];
@@ -996,7 +1055,7 @@ async function manejarCallbackTelegram(cb) {
                 await editarMensajeTelegram(
                     chatId,
                     messageId,
-                    `${formatearFichaPendiente(borrador, true)}\n\nAsignado a ${persona}. Continúa configurando o presiona *Listo / Guardar*:`,
+                    `${formatearFichaPendiente(borrador, true)}\n\n4️⃣ Asignado a ${persona}. Continúa con *Asunto* o presiona *Listo / Guardar*:`,
                     construirTecladoBorrador(folio)
                 );
                 return;
@@ -1047,43 +1106,39 @@ async function procesarMensajeTelegram(msg) {
         .trim();
 
     try {
-        const esComandoExplicito = /^(\/|agendar|agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm);
+        const esConsultaHoy =
+            /\bque tenemos hoy\b/.test(textoNorm) ||
+            /\bq tenemos hoy\b/.test(textoNorm) ||
+            /\bagenda hoy\b/.test(textoNorm) ||
+            /\bagenda de hoy\b/.test(textoNorm) ||
+            /\bque hay hoy\b/.test(textoNorm) ||
+            /\bq hay hoy\b/.test(textoNorm) ||
+            textoNorm === 'hoy';
 
-        const esperaAsunto = esperandoAsuntoPorChat.get(chatId);
-        if (esperaAsunto && !esComandoExplicito) {
-            esperandoAsuntoPorChat.delete(chatId);
+        const esComandoExplicito =
+            /^(\/|agendar|agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm) ||
+            esConsultaHoy;
+
+        const esperaTema = esperandoTemaPorChat.get(chatId);
+        if (esperaTema && !esComandoExplicito) {
+            esperandoTemaPorChat.delete(chatId);
             const borrador = borradoresPendientesPorChat.get(chatId);
 
-            if (borrador && borrador.folio === esperaAsunto.folio) {
+            if (borrador && borrador.folio === esperaTema.folio) {
                 borrador.incidente = texto;
                 borradoresPendientesPorChat.set(chatId, borrador);
+                esperandoFechaHoraPorChat.set(chatId, { folio: borrador.folio, messageId: null });
+
                 await enviarMensajeTelegram(
                     chatId,
-                    `📝 Asunto actualizado en borrador *[${borrador.folio}]*:\n${formatearFichaPendiente(borrador, true)}\n\nPresiona *Listo / Guardar* cuando termines:`,
+                    `✅ Tema registrado en borrador *[${borrador.folio}]*.\n\n` +
+                    `${formatearFichaPendiente(borrador, true)}\n\n` +
+                    `2️⃣ *Indica la fecha y hora* (ej. \`2026-12-15 12:00\` o \`mañana a las 11 horas\`):`,
                     'Markdown',
                     construirTecladoBorrador(borrador.folio)
                 );
                 return;
             }
-
-            const doc = await Pendiente.findOneAndUpdate(
-                { folio: esperaAsunto.folio },
-                { incidente: texto },
-                { new: true }
-            );
-
-            if (!doc) {
-                await enviarMensajeTelegram(chatId, `⚠️ No encontré el registro ${esperaAsunto.folio}.`);
-                return;
-            }
-
-            await enviarMensajeTelegram(
-                chatId,
-                `✅ Asunto actualizado en *[${doc.folio}]*:\n${formatearFichaPendiente(doc, false)}`,
-                'Markdown',
-                construirTecladoAccionesPendiente(doc)
-            );
-            return;
         }
 
         const esperaFechaHora = esperandoFechaHoraPorChat.get(chatId);
@@ -1111,7 +1166,8 @@ async function procesarMensajeTelegram(msg) {
 
                 await enviarMensajeTelegram(
                     chatId,
-                    `📅 Fecha/hora actualizada en borrador *[${borrador.folio}]*:\n${formatearFichaPendiente(borrador, true)}\n\nPresiona *Listo / Guardar* cuando termines:`,
+                    `📅 Fecha/hora actualizada en borrador *[${borrador.folio}]*:\n${formatearFichaPendiente(borrador, true)}\n\n` +
+                    `3️⃣ Selecciona *Prioridad*, 4️⃣ *Asignar* y 5️⃣ *Asunto* con los botones; luego presiona *Listo / Guardar*:`,
                     'Markdown',
                     construirTecladoBorrador(borrador.folio)
                 );
@@ -1139,13 +1195,56 @@ async function procesarMensajeTelegram(msg) {
             return;
         }
 
+        const esperaAsunto = esperandoAsuntoPorChat.get(chatId);
+        if (esperaAsunto && !esComandoExplicito) {
+            esperandoAsuntoPorChat.delete(chatId);
+            const borrador = borradoresPendientesPorChat.get(chatId);
+
+            if (borrador && borrador.folio === esperaAsunto.folio) {
+                borrador.incidente = texto;
+                borradoresPendientesPorChat.set(chatId, borrador);
+                await enviarMensajeTelegram(
+                    chatId,
+                    `📝 5️⃣ Asunto actualizado en borrador *[${borrador.folio}]*:\n${formatearFichaPendiente(borrador, true)}\n\nPresiona *Listo / Guardar* cuando termines:`,
+                    'Markdown',
+                    construirTecladoBorrador(borrador.folio)
+                );
+                return;
+            }
+
+            const doc = await Pendiente.findOneAndUpdate(
+                { folio: esperaAsunto.folio },
+                { incidente: texto },
+                { new: true }
+            );
+
+            if (!doc) {
+                await enviarMensajeTelegram(chatId, `⚠️ No encontré el registro ${esperaAsunto.folio}.`);
+                return;
+            }
+
+            await enviarMensajeTelegram(
+                chatId,
+                `✅ Asunto actualizado en *[${doc.folio}]*:\n${formatearFichaPendiente(doc, false)}`,
+                'Markdown',
+                construirTecladoAccionesPendiente(doc)
+            );
+            return;
+        }
+
+        // Consultar actividades y reuniones del día
+        if (esConsultaHoy) {
+            await enviarPendientesConBotones(chatId, true);
+            return;
+        }
+
         // Agendar reunión o actividad en borrador hasta presionar Listo / Guardar
-        if (/^(agendar|agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm) && !/\b(agenda|pendiente|que hay|q hay|hoy)\b/.test(textoNorm)) {
+        if (/^(agendar|agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm) && !/\b(agenda|pendiente|que hay|q hay)\b/.test(textoNorm)) {
             await prepararBorradorDesdeTelegram(chatId, texto);
             return;
         }
 
-        // Consultar informe completo con botones ante: pendiente, agenda, que hay, q hay, hoy
+        // Consultar informe completo activo
         if (
             textoNorm === '/pendientes' ||
             textoNorm === '/actividades' ||
@@ -1156,19 +1255,19 @@ async function procesarMensajeTelegram(msg) {
             /\bagenda\b/.test(textoNorm) ||
             /\bque hay\b/.test(textoNorm) ||
             /\bq hay\b/.test(textoNorm) ||
-            /\bhoy\b/.test(textoNorm) ||
             /reunion/.test(textoNorm) ||
             /actividades/.test(textoNorm)
         ) {
-            await enviarPendientesConBotones(chatId);
+            await enviarPendientesConBotones(chatId, false);
             return;
         }
 
         await enviarMensajeTelegram(
             chatId,
             `🤖 Comandos disponibles:\n\n` +
-            `• Consultar todo: "pendiente", "Pendiente","Pendientes", "agenda","Agenda", "Q hay", "que hay" o "Hoy"\n` +
-            `• Agendar: "Agendar reunión mañana 15 a las 12 horas en CGMAIG" (luego te pide/confirma fecha y horario, prioridad, asignado, asunto y Listo / Guardar)`
+            `• Del día: "que tenemos hoy", "Q tenemos hoy", "agenda hoy" o "agenda de hoy"\n` +
+            `• Todo lo activo: "pendiente", "agenda", "que hay" o "q hay"\n` +
+            `• Agendar: "agendar", "agendar reunion" o "agendar actividad" (te pedirá tema, fecha y hora, prioridad, asignar, asunto y Listo / Guardar)`
         );
     } catch (err) {
         console.error("🔴 Error procesando mensaje de Telegram:", err);
