@@ -452,6 +452,59 @@ PERSONAL_BOT.forEach((persona, idx) => {
 const borradoresPendientesPorChat = new Map();
 // Estado temporal para esperar el texto del asunto/descripción
 const esperandoAsuntoPorChat = new Map();
+// Estado temporal para esperar fecha y/o horario
+const esperandoFechaHoraPorChat = new Map();
+
+function extraerFechaYHoraDeTexto(texto) {
+    let vencimiento = '';
+    let horaReunion = '';
+    let restante = texto;
+
+    const matchFechaIso = restante.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+    if (matchFechaIso) {
+        vencimiento = matchFechaIso[1];
+        restante = restante.replace(matchFechaIso[0], ' ').trim();
+    }
+
+    if (!vencimiento) {
+        const matchFechaLat = restante.match(/\b(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})\b/);
+        if (matchFechaLat) {
+            const dd = String(parseInt(matchFechaLat[1], 10)).padStart(2, '0');
+            const mm = String(parseInt(matchFechaLat[2], 10)).padStart(2, '0');
+            const yyyy = matchFechaLat[3];
+            vencimiento = `${yyyy}-${mm}-${dd}`;
+            restante = restante.replace(matchFechaLat[0], ' ').trim();
+        }
+    }
+
+    const norm = restante.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (!vencimiento && /\bmanana\b/.test(norm)) {
+        const mx = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+        mx.setDate(mx.getDate() + 1);
+        vencimiento = `${mx.getFullYear()}-${String(mx.getMonth() + 1).padStart(2, '0')}-${String(mx.getDate()).padStart(2, '0')}`;
+        restante = restante.replace(/\bma[ñn]ana(?:\s+\d{1,2})?\b/i, ' ').trim();
+    } else if (!vencimiento && /\bhoy\b/.test(norm)) {
+        const mx = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+        vencimiento = `${mx.getFullYear()}-${String(mx.getMonth() + 1).padStart(2, '0')}-${String(mx.getDate()).padStart(2, '0')}`;
+        restante = restante.replace(/\bhoy\b/i, ' ').trim();
+    }
+
+    const matchHora = restante.match(/\b(?:a\s+las\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*(?:horas?|hrs?|h))?\b/i);
+    if (
+        matchHora &&
+        (/\ba\s+las\b/i.test(matchHora[0]) ||
+         /\b(?:horas?|hrs?|h)\b/i.test(matchHora[0]) ||
+         Boolean(matchHora[2]) ||
+         /^\s*\d{1,2}(?::\d{2})?\s*$/i.test(restante.trim()))
+    ) {
+        const hh = String(parseInt(matchHora[1], 10)).padStart(2, '0');
+        const min = matchHora[2] ? matchHora[2].padStart(2, '0') : '00';
+        horaReunion = `${hh}:${min}`;
+        restante = restante.replace(matchHora[0], ' ').trim();
+    }
+
+    return { vencimiento, horaReunion, restante };
+}
 
 function formatearFechaConDia(fechaStr) {
     if (!fechaStr) return 'Sin fecha';
@@ -527,7 +580,7 @@ function formatearFichaPendiente(item, esBorrador = false) {
     );
 }
 
-// Orden: 1. Prioridad, 2. Asignar, 3. Asunto, 4. Finalizar
+// Orden: 1. Prioridad, 2. Asignar, 3. Fecha/Hora y Asunto, 4. Finalizar
 function construirTecladoAccionesPendiente(item) {
     const filaPrioridad = [
         { text: '🔴 Alta', callback_data: `pr:${item.folio}:Alta` },
@@ -537,6 +590,7 @@ function construirTecladoAccionesPendiente(item) {
 
     const filaAsignarYAsunto = [
         { text: '👤 Asignar', callback_data: `ma:${item.folio}` },
+        { text: '📅 Fecha/Hora', callback_data: `fh:${item.folio}` },
         { text: '📝 Asunto', callback_data: `as:${item.folio}` }
     ];
 
@@ -549,7 +603,7 @@ function construirTecladoAccionesPendiente(item) {
     };
 }
 
-// Orden para borrador antes de guardar: 1. Prioridad, 2. Asignar, 3. Asunto, 4. Listo / Guardar, 5. Cancelar
+// Orden para borrador antes de guardar: 1. Prioridad, 2. Asignar, 3. Fecha/Hora y Asunto, 4. Listo / Guardar, 5. Cancelar
 function construirTecladoBorrador(folioTemp) {
     const filas = [
         [
@@ -568,7 +622,10 @@ function construirTecladoBorrador(folioTemp) {
         );
     }
 
-    filas.push([{ text: '📝 Asunto', callback_data: `as:${folioTemp}` }]);
+    filas.push([
+        { text: '📅 Fecha / Hora', callback_data: `fh:${folioTemp}` },
+        { text: '📝 Asunto', callback_data: `as:${folioTemp}` }
+    ]);
     filas.push([{ text: '💾 Listo / Guardar', callback_data: `gbo:${folioTemp}` }]);
     filas.push([{ text: '🗑️ Cancelar', callback_data: `cbo:${folioTemp}` }]);
 
@@ -673,35 +730,11 @@ async function prepararBorradorDesdeTelegram(chatId, textoOriginal) {
 
     let prioridad = 'Media';
     let turnado = '';
-    let vencimiento = '';
-    let horaReunion = '';
-    let tema = '';
 
-    let trabajo = limpio;
-
-    const matchFechaIso = trabajo.match(/\b(\d{4}-\d{2}-\d{2})\b/);
-    if (matchFechaIso) {
-        vencimiento = matchFechaIso[1];
-        trabajo = trabajo.replace(matchFechaIso[0], ' ').trim();
-    }
-
-    if (!vencimiento && /\bmanana\b/i.test(trabajo.normalize('NFD').replace(/[\u0300-\u036f]/g, ''))) {
-        const ahoraMx = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
-        ahoraMx.setDate(ahoraMx.getDate() + 1);
-        const yyyy = ahoraMx.getFullYear();
-        const mm = String(ahoraMx.getMonth() + 1).padStart(2, '0');
-        const dd = String(ahoraMx.getDate()).padStart(2, '0');
-        vencimiento = `${yyyy}-${mm}-${dd}`;
-        trabajo = trabajo.replace(/\bma[ñn]ana(?:\s+\d{1,2})?\b/i, ' ').trim();
-    }
-
-    const matchHora = trabajo.match(/\b(?:a\s+las\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*horas?)?\b/i);
-    if (matchHora && (/\ba\s+las\b/i.test(matchHora[0]) || /\bhoras?\b/i.test(matchHora[0]) || Boolean(matchHora[2]))) {
-        const hh = String(parseInt(matchHora[1], 10)).padStart(2, '0');
-        const min = matchHora[2] ? matchHora[2].padStart(2, '0') : '00';
-        horaReunion = `${hh}:${min}`;
-        trabajo = trabajo.replace(matchHora[0], ' ').trim();
-    }
+    const fechaHoraParsed = extraerFechaYHoraDeTexto(limpio);
+    const vencimiento = fechaHoraParsed.vencimiento;
+    const horaReunion = fechaHoraParsed.horaReunion;
+    let trabajo = fechaHoraParsed.restante;
 
     const matchPrioridad = trabajo.match(/(?:\bprioridad\s+|\()(alta|media|baja)\)?\b/i);
     if (matchPrioridad) {
@@ -725,7 +758,7 @@ async function prepararBorradorDesdeTelegram(chatId, textoOriginal) {
         }
     }
 
-    tema = trabajo
+    let tema = trabajo
         .replace(/\b(?:en|el|la|los|las|de|del|a)\b$/i, '')
         .replace(/\s{2,}/g, ' ')
         .trim();
@@ -748,10 +781,12 @@ async function prepararBorradorDesdeTelegram(chatId, textoOriginal) {
     };
 
     borradoresPendientesPorChat.set(chatId, borrador);
+    esperandoFechaHoraPorChat.set(chatId, { folio: folioTemp, messageId: null });
 
     const textoPregunta =
         `${formatearFichaPendiente(borrador, true)}\n\n` +
-        `Configura prioridad, responsable y asunto; luego presiona *Listo / Guardar* para almacenar:`;
+        `📅 *Indica la fecha y horario* (ej. \`2026-12-15 12:00\` o \`mañana a las 11 horas\`), ` +
+        `o ajusta prioridad, responsable y asunto con los botones; luego presiona *Listo / Guardar*:`;
 
     await enviarMensajeTelegram(
         chatId,
@@ -784,6 +819,7 @@ async function guardarBorradorEnMongo(chatId, messageId, cbId) {
     await nuevoRegistro.save();
     borradoresPendientesPorChat.delete(chatId);
     esperandoAsuntoPorChat.delete(chatId);
+    esperandoFechaHoraPorChat.delete(chatId);
 
     await responderCallback(cbId, `Guardado como ${folioFinal}`);
     await editarMensajeTelegram(
@@ -797,6 +833,7 @@ async function guardarBorradorEnMongo(chatId, messageId, cbId) {
 async function cancelarBorrador(chatId, messageId, cbId) {
     borradoresPendientesPorChat.delete(chatId);
     esperandoAsuntoPorChat.delete(chatId);
+    esperandoFechaHoraPorChat.delete(chatId);
 
     await responderCallback(cbId, 'Borrador cancelado');
     await editarMensajeTelegram(
@@ -848,6 +885,19 @@ async function manejarCallbackTelegram(cb) {
                     `✅ [${doc.folio}] ${doc.incidente}\nMarcado como finalizado.`
                 );
             }
+            return;
+        }
+
+        // Solicitar fecha y horario
+        if (dataCb.startsWith('fh:')) {
+            const folio = dataCb.split(':')[1];
+            esperandoFechaHoraPorChat.set(chatId, { folio, messageId });
+            await responderCallback(cb.id, `Escribe fecha y hora para ${folio}`);
+            await enviarMensajeTelegram(
+                chatId,
+                `📅 Escribe la *fecha y horario* para *[${folio}]* (ejemplo: \`2026-12-15 12:00\` o \`mañana a las 11 horas\`):`,
+                'Markdown'
+            );
             return;
         }
 
@@ -912,7 +962,10 @@ async function manejarCallbackTelegram(cb) {
                     }))
                 );
             }
-            filas.push([{ text: '📝 Asunto', callback_data: `as:${folio}` }]);
+            filas.push([
+                { text: '📅 Fecha/Hora', callback_data: `fh:${folio}` },
+                { text: '📝 Asunto', callback_data: `as:${folio}` }
+            ]);
             filas.push([{ text: '✅ Finalizar', callback_data: `fin:${folio}` }]);
 
             await responderCallback(cb.id, 'Selecciona responsable');
@@ -994,9 +1047,9 @@ async function procesarMensajeTelegram(msg) {
         .trim();
 
     try {
-        const esperaAsunto = esperandoAsuntoPorChat.get(chatId);
         const esComandoExplicito = /^(\/|agendar|agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm);
 
+        const esperaAsunto = esperandoAsuntoPorChat.get(chatId);
         if (esperaAsunto && !esComandoExplicito) {
             esperandoAsuntoPorChat.delete(chatId);
             const borrador = borradoresPendientesPorChat.get(chatId);
@@ -1033,13 +1086,66 @@ async function procesarMensajeTelegram(msg) {
             return;
         }
 
+        const esperaFechaHora = esperandoFechaHoraPorChat.get(chatId);
+        if (esperaFechaHora && !esComandoExplicito) {
+            esperandoFechaHoraPorChat.delete(chatId);
+            const parsed = extraerFechaYHoraDeTexto(texto);
+            const nuevaFecha = parsed.vencimiento;
+            const nuevaHora = parsed.horaReunion;
+
+            if (!nuevaFecha && !nuevaHora) {
+                await enviarMensajeTelegram(
+                    chatId,
+                    `⚠️ No logré detectar fecha ni hora en "${texto}". Intenta con algo como \`2026-12-15 12:00\` o \`mañana a las 10 horas\`.`,
+                    'Markdown'
+                );
+                esperandoFechaHoraPorChat.set(chatId, esperaFechaHora);
+                return;
+            }
+
+            const borrador = borradoresPendientesPorChat.get(chatId);
+            if (borrador && borrador.folio === esperaFechaHora.folio) {
+                if (nuevaFecha) borrador.vencimiento = nuevaFecha;
+                if (nuevaHora) borrador.horaReunion = nuevaHora;
+                borradoresPendientesPorChat.set(chatId, borrador);
+
+                await enviarMensajeTelegram(
+                    chatId,
+                    `📅 Fecha/hora actualizada en borrador *[${borrador.folio}]*:\n${formatearFichaPendiente(borrador, true)}\n\nPresiona *Listo / Guardar* cuando termines:`,
+                    'Markdown',
+                    construirTecladoBorrador(borrador.folio)
+                );
+                return;
+            }
+
+            const updateFields = {};
+            if (nuevaFecha) updateFields.vencimiento = nuevaFecha;
+            if (nuevaHora) updateFields.horaReunion = nuevaHora;
+
+            const doc = await Pendiente.findOneAndUpdate(
+                { folio: esperaFechaHora.folio },
+                updateFields,
+                { new: true }
+            );
+
+            if (doc) {
+                await enviarMensajeTelegram(
+                    chatId,
+                    `✅ Fecha/hora actualizada en *[${doc.folio}]*:\n${formatearFichaPendiente(doc, false)}`,
+                    'Markdown',
+                    construirTecladoAccionesPendiente(doc)
+                );
+            }
+            return;
+        }
+
         // Agendar reunión o actividad en borrador hasta presionar Listo / Guardar
-        if (/^(agendar|agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm) && !/\b(agenda|pendiente|que hay|hoy)\b/.test(textoNorm)) {
+        if (/^(agendar|agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm) && !/\b(agenda|pendiente|que hay|q hay|hoy)\b/.test(textoNorm)) {
             await prepararBorradorDesdeTelegram(chatId, texto);
             return;
         }
 
-        // Consultar informe completo con botones ante: pendiente, agenda, que hay, hoy
+        // Consultar informe completo con botones ante: pendiente, agenda, que hay, q hay, hoy
         if (
             textoNorm === '/pendientes' ||
             textoNorm === '/actividades' ||
@@ -1049,6 +1155,7 @@ async function procesarMensajeTelegram(msg) {
             /\bpendiente\b/.test(textoNorm) ||
             /\bagenda\b/.test(textoNorm) ||
             /\bque hay\b/.test(textoNorm) ||
+            /\bq hay\b/.test(textoNorm) ||
             /\bhoy\b/.test(textoNorm) ||
             /reunion/.test(textoNorm) ||
             /actividades/.test(textoNorm)
@@ -1060,8 +1167,8 @@ async function procesarMensajeTelegram(msg) {
         await enviarMensajeTelegram(
             chatId,
             `🤖 Comandos disponibles:\n\n` +
-            `• Consultar todo: "pendiente", "Pendiente", "agenda", "Q hay", "que hay" o "Hoy"\n` +
-            `• Agendar: "Agendar reunión mañana 15 a las 12 horas en CGMAIG" (luego elige prioridad, asignado, asunto y Listo / Guardar)`
+            `• Consultar todo: "pendiente", "Pendiente","Pendientes", "agenda","Agenda", "Q hay", "que hay" o "Hoy"\n` +
+            `• Agendar: "Agendar reunión mañana 15 a las 12 horas en CGMAIG" (luego te pide/confirma fecha y horario, prioridad, asignado, asunto y Listo / Guardar)`
         );
     } catch (err) {
         console.error("🔴 Error procesando mensaje de Telegram:", err);
