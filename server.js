@@ -448,6 +448,9 @@ PERSONAL_BOT.forEach((persona, idx) => {
     PERSONA_A_INDICE[persona] = idx;
 });
 
+// Estado temporal para esperar el nuevo asunto/descripción por chatId
+const esperandoAsuntoPorChat = new Map();
+
 function formatearFechaConDia(fechaStr) {
     if (!fechaStr) return 'Sin fecha';
     try {
@@ -528,13 +531,14 @@ function construirTecladoAccionesPendiente(item) {
         { text: '👤 Asignar', callback_data: `ma:${item.folio}` }
     ];
 
-    const filaPrioridades = [
+    const filaSecundaria = [
+        { text: '📝 Asunto', callback_data: `as:${item.folio}` },
         { text: 'Prioridad Baja', callback_data: `pr:${item.folio}:Baja` },
         { text: 'Prioridad Media', callback_data: `pr:${item.folio}:Media` }
     ];
 
     return {
-        inline_keyboard: [filaAcciones, filaPrioridades]
+        inline_keyboard: [filaAcciones, filaSecundaria]
     };
 }
 
@@ -544,6 +548,9 @@ function construirTecladoConfiguracionInicial(folio) {
             { text: '🔴 Alta', callback_data: `pr:${folio}:Alta` },
             { text: '🟡 Media', callback_data: `pr:${folio}:Media` },
             { text: '🟢 Baja', callback_data: `pr:${folio}:Baja` }
+        ],
+        [
+            { text: '📝 Asunto', callback_data: `as:${folio}` }
         ]
     ];
 
@@ -629,13 +636,13 @@ async function crearRegistroDesdeTelegram(chatId, textoOriginal) {
     const tipo = esReunion ? 'Reunión' : 'Actividad';
 
     limpio = limpio
-        .replace(/^(?:por\s+favor\s+)?(?:ag[eé]ndame|agenda|agrega|crea|anota|registra|pon)\s+(?:esta\s+|una\s+|la\s+|un\s+|el\s+)?(?:actividad|reuni[oó]n|junta|pendiente|tema)?\s*:?\s*/i, '')
+        .replace(/^(?:por\s+favor\s+)?(?:agendar|ag[eé]ndame|agenda|agrega|crea|anota|registra|pon)\s+(?:esta\s+|una\s+|la\s+|un\s+|el\s+)?(?:actividad|reuni[oó]n|junta|pendiente|tema)?\s*:?\s*/i, '')
         .trim();
 
     if (!limpio) {
         await enviarMensajeTelegram(
             chatId,
-            "⚠️ Indica el tema de la actividad o reunión. Ejemplo:\nAgendame esta actividad: Revisar respaldos de red"
+            "⚠️ Indica el tema de la actividad o reunión. Ejemplo:\nAgendar reunión mañana 15 a las 12 horas en CGMAIG"
         );
         return;
     }
@@ -646,96 +653,66 @@ async function crearRegistroDesdeTelegram(chatId, textoOriginal) {
     let horaReunion = '';
     let tema = '';
 
-    if (limpio.includes(',') || limpio.includes('/')) {
-        const separador = limpio.includes('/') ? '/' : ',';
-        const partes = limpio.split(separador).map(p => p.trim()).filter(Boolean);
+    let trabajo = limpio;
 
-        tema = partes.shift() || '';
-
-        for (const parte of partes) {
-            const pNorm = parte.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-
-            const matchPrio = pNorm.match(/^(?:prioridad\s*)?(alta|media|baja)$/);
-            if (matchPrio) {
-                const val = matchPrio[1];
-                prioridad = val.charAt(0).toUpperCase() + val.slice(1);
-                continue;
-            }
-
-            const matchFecha = parte.match(/^(\d{4}-\d{2}-\d{2})$/);
-            if (matchFecha) {
-                vencimiento = matchFecha[1];
-                continue;
-            }
-
-            const matchHora = parte.match(/^(?:a\s+las\s+)?(\d{1,2}:\d{2})$/i);
-            if (matchHora) {
-                horaReunion = matchHora[1].padStart(5, '0');
-                continue;
-            }
-
-            const personaEncontrada = PERSONAL_BOT.find(persona => {
-                const perNorm = persona.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-                return pNorm === perNorm ||
-                    pNorm === `a ${perNorm}` ||
-                    pNorm === `para ${perNorm}` ||
-                    pNorm === `turnado a ${perNorm}` ||
-                    pNorm === `asignado a ${perNorm}`;
-            });
-
-            if (personaEncontrada) {
-                turnado = personaEncontrada;
-                continue;
-            }
-
-            tema += `, ${parte}`;
-        }
-    } else {
-        let trabajo = limpio;
-
-        const matchPrioridad = trabajo.match(/(?:\bprioridad\s+|\()(alta|media|baja)\)?\b/i);
-        if (matchPrioridad) {
-            const p = matchPrioridad[1].toLowerCase();
-            prioridad = p.charAt(0).toUpperCase() + p.slice(1);
-            trabajo = trabajo.replace(matchPrioridad[0], ' ').trim();
-        }
-
-        const matchFechaIso = trabajo.match(/\b(\d{4}-\d{2}-\d{2})\b/);
-        if (matchFechaIso) {
-            vencimiento = matchFechaIso[1];
-            trabajo = trabajo.replace(matchFechaIso[0], ' ').trim();
-        }
-
-        const matchHora = trabajo.match(/\b(?:a\s+las\s+)?(\d{1,2}:\d{2})\b/i);
-        if (matchHora) {
-            horaReunion = matchHora[1].padStart(5, '0');
-            trabajo = trabajo.replace(matchHora[0], ' ').trim();
-        }
-
-        for (const persona of PERSONAL_BOT) {
-            const regexConPreposicion = new RegExp(`\\b(?:turnado\\s+a|asignado\\s+a|para|a)\\s+${persona}\\b`, 'i');
-            const regexSuelto = new RegExp(`\\b${persona}\\b`, 'i');
-
-            if (regexConPreposicion.test(trabajo)) {
-                turnado = persona;
-                trabajo = trabajo.replace(regexConPreposicion, ' ').trim();
-                break;
-            } else if (regexSuelto.test(trabajo)) {
-                turnado = persona;
-                trabajo = trabajo.replace(regexSuelto, ' ').trim();
-                break;
-            }
-        }
-
-        tema = trabajo
-            .replace(/\s+(?:para\s+el|el\s+d[ií]a|con\s+prioridad|turnado|asignado)\s*$/i, '')
-            .replace(/\s{2,}/g, ' ')
-            .trim();
+    // Fecha ISO YYYY-MM-DD
+    const matchFechaIso = trabajo.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+    if (matchFechaIso) {
+        vencimiento = matchFechaIso[1];
+        trabajo = trabajo.replace(matchFechaIso[0], ' ').trim();
     }
 
+    // "mañana" o "mañana 15" usando zona horaria de México
+    if (!vencimiento && /\bmanana\b/i.test(trabajo.normalize('NFD').replace(/[\u0300-\u036f]/g, ''))) {
+        const ahoraMx = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+        ahoraMx.setDate(ahoraMx.getDate() + 1);
+        const yyyy = ahoraMx.getFullYear();
+        const mm = String(ahoraMx.getMonth() + 1).padStart(2, '0');
+        const dd = String(ahoraMx.getDate()).padStart(2, '0');
+        vencimiento = `${yyyy}-${mm}-${dd}`;
+        trabajo = trabajo.replace(/\bma[ñn]ana(?:\s+\d{1,2})?\b/i, ' ').trim();
+    }
+
+    // Hora: "a las 12 horas", "a las 12:30" o "12:00"
+    const matchHora = trabajo.match(/\b(?:a\s+las\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*horas?)?\b/i);
+    if (matchHora && (/\ba\s+las\b/i.test(matchHora[0]) || /\bhoras?\b/i.test(matchHora[0]) || Boolean(matchHora[2]))) {
+        const hh = String(parseInt(matchHora[1], 10)).padStart(2, '0');
+        const min = matchHora[2] ? matchHora[2].padStart(2, '0') : '00';
+        horaReunion = `${hh}:${min}`;
+        trabajo = trabajo.replace(matchHora[0], ' ').trim();
+    }
+
+    // Prioridad
+    const matchPrioridad = trabajo.match(/(?:\bprioridad\s+|\()(alta|media|baja)\)?\b/i);
+    if (matchPrioridad) {
+        const p = matchPrioridad[1].toLowerCase();
+        prioridad = p.charAt(0).toUpperCase() + p.slice(1);
+        trabajo = trabajo.replace(matchPrioridad[0], ' ').trim();
+    }
+
+    // Responsable
+    for (const persona of PERSONAL_BOT) {
+        const regexConPreposicion = new RegExp(`\\b(?:turnado\\s+a|asignado\\s+a|para|a)\\s+${persona}\\b`, 'i');
+        const regexSuelto = new RegExp(`\\b${persona}\\b`, 'i');
+
+        if (regexConPreposicion.test(trabajo)) {
+            turnado = persona;
+            trabajo = trabajo.replace(regexConPreposicion, ' ').trim();
+            break;
+        } else if (regexSuelto.test(trabajo)) {
+            turnado = persona;
+            trabajo = trabajo.replace(regexSuelto, ' ').trim();
+            break;
+        }
+    }
+
+    tema = trabajo
+        .replace(/\b(?:en|el|la|los|las|de|del|a)\b$/i, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+
     if (!tema) {
-        await enviarMensajeTelegram(chatId, "⚠️ Falta el tema o descripción del registro.");
-        return;
+        tema = tipo === 'Reunión' ? 'Reunión' : 'Actividad';
     }
 
     const prefijo = tipo === 'Reunión' ? 'REU' : 'ACT';
@@ -767,7 +744,7 @@ async function crearRegistroDesdeTelegram(chatId, textoOriginal) {
 
     const textoPregunta =
         `${formatearFichaPendiente(nuevoRegistro)}\n\n` +
-        `¿Qué prioridad y a quién deseas asignar [${nuevoRegistro.folio}]?`;
+        `¿Qué prioridad, asunto y a quién deseas asignar [${nuevoRegistro.folio}]?`;
 
     await enviarMensajeTelegram(
         chatId,
@@ -792,6 +769,7 @@ async function manejarCallbackTelegram(cb) {
 
         if (dataCb.startsWith('fin:')) {
             const folio = dataCb.split(':')[1];
+            esperandoAsuntoPorChat.delete(chatId);
             const doc = await Pendiente.findOneAndUpdate(
                 { folio },
                 { finalizado: true, fechaFinalizacion: new Date() },
@@ -809,6 +787,18 @@ async function manejarCallbackTelegram(cb) {
             return;
         }
 
+        if (dataCb.startsWith('as:')) {
+            const folio = dataCb.split(':')[1];
+            esperandoAsuntoPorChat.set(chatId, { folio, messageId });
+            await responderCallback(cb.id, `Escribe el asunto para ${folio}`);
+            await enviarMensajeTelegram(
+                chatId,
+                `📝 Escribe el *asunto / descripción* que deseas guardar para *[${folio}]*:`,
+                'Markdown'
+            );
+            return;
+        }
+
         if (dataCb.startsWith('pr:')) {
             const [, folio, nuevaPrioridad] = dataCb.split(':');
             const doc = await Pendiente.findOneAndUpdate(
@@ -822,7 +812,7 @@ async function manejarCallbackTelegram(cb) {
                 await editarMensajeTelegram(
                     chatId,
                     messageId,
-                    `${formatearFichaPendiente(doc)}\n\nPrioridad actualizada a ${nuevaPrioridad}. Selecciona a quién asignar o ajusta prioridad:`,
+                    `${formatearFichaPendiente(doc)}\n\nPrioridad actualizada a ${nuevaPrioridad}. Selecciona a quién asignar, asunto o prioridad:`,
                     construirTecladoConfiguracionInicial(doc.folio)
                 );
             }
@@ -895,7 +885,32 @@ async function procesarMensajeTelegram(msg) {
         .trim();
 
     try {
-        if (/^(agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm)) {
+        const esperaAsunto = esperandoAsuntoPorChat.get(chatId);
+        const esComandoExplicito = /^(\/|agendar|agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm);
+
+        if (esperaAsunto && !esComandoExplicito) {
+            esperandoAsuntoPorChat.delete(chatId);
+            const doc = await Pendiente.findOneAndUpdate(
+                { folio: esperaAsunto.folio },
+                { incidente: texto },
+                { new: true }
+            );
+
+            if (!doc) {
+                await enviarMensajeTelegram(chatId, `⚠️ No encontré el registro ${esperaAsunto.folio}.`);
+                return;
+            }
+
+            await enviarMensajeTelegram(
+                chatId,
+                `✅ Asunto actualizado en *[${doc.folio}]*:\n${formatearFichaPendiente(doc)}`,
+                'Markdown',
+                construirTecladoConfiguracionInicial(doc.folio)
+            );
+            return;
+        }
+
+        if (/^(agendar|agendame|agenda|agrega|crea|anota|registra|pon)\b/.test(textoNorm)) {
             await crearRegistroDesdeTelegram(chatId, texto);
             return;
         }
@@ -927,7 +942,7 @@ async function procesarMensajeTelegram(msg) {
         await enviarMensajeTelegram(
             chatId,
             `🤖 Comandos disponibles:\n\n` +
-            `• Agendar: "Agendame esta actividad: Revisar red" (luego elige prioridad y responsable con botones)\n` +
+            `• Agendar: "Agendar reunión mañana 15 a las 12 horas en CGMAIG"\n` +
             `• Ver pendientes con botones: "¿Qué pendientes hay?" o "/pendientes"\n` +
             `• Ver agenda: "¿Qué reuniones tengo?" o "/agenda"`
         );
