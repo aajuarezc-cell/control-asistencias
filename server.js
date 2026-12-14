@@ -1060,7 +1060,7 @@ async function procesarMensajeTelegram(msg) {
         await enviarMensajeTelegram(
             chatId,
             `🤖 Comandos disponibles:\n\n` +
-            `• Consultar todo: "pendiente", "agenda", "que hay" o "hoy"\n` +
+            `• Consultar todo: "pendiente", "Pendiente", "agenda", "Q hay", "que hay" o "Hoy"\n` +
             `• Agendar: "Agendar reunión mañana 15 a las 12 horas en CGMAIG" (luego elige prioridad, asignado, asunto y Listo / Guardar)`
         );
     } catch (err) {
